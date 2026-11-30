@@ -78,6 +78,11 @@ export default {
       }
       await next()
     })
+    // 仿米游社插件：中间件把 * 开头的改写成 # 开头，群前缀须在它之前剥掉
+    ctx.middleware(async (e, next) => {
+      if (e.kind === "message" && e.text.startsWith("*")) e.text = "#" + e.text.slice(1)
+      await next()
+    })
   },
   [brand]: true
 }
@@ -686,6 +691,32 @@ describe("群规则", () => {
       mock.driver.receiveGroup("阿云#谁", { gid: "800001", uid: "20009" })
     }, 3)
     expect(texts).toEqual(["pong", "你是 20002", "你是 20009"].sort())
+  })
+
+  it("群前缀在中间件之前剥掉：中间件改写的 * 写法照常命中，% 不被内核映射", async () => {
+    const { app, mock } = await boot("scope:\n  prefix: 小云\n")
+    await login(app)
+    const texts = await repliesOf(mock, () => {
+      mock.driver.receiveGroup("小云*谁", { gid: "800001", uid: "20020" })
+      mock.driver.receiveGroup("小云 %谁", { gid: "800001", uid: "20021" })
+      // @机器人 之后的文本段常以空格开头
+      mock.driver.receiveGroup(" 小云 #谁", { gid: "800001", uid: "20023", atMe: true })
+    }, 3)
+    expect(texts).toEqual(["pong", "你是 20020", "你是 20023"].sort())
+  })
+
+  it("只去掉群前缀及其前后的空格，指令里的空格原样交给插件", async () => {
+    const { app, mock } = await boot("scope:\n  prefix: 小云\n")
+    await login(app)
+    const seen: Array<{ text: string; message: string }> = []
+    app.events.on("message", e => {
+      if (!e.isGroup) return
+      const message = e.message.map(s => (s.type === "text" ? s.text : "")).join("")
+      seen.push({ text: e.text, message })
+    })
+    mock.driver.receiveGroup("  小云  #帮 助", { gid: "800001", uid: "20022" })
+    await vi.waitFor(() => expect(seen).toHaveLength(1))
+    expect(seen[0]).toEqual({ text: "#帮 助", message: "#帮 助" })
   })
 
   it("群前缀与机器人昵称是同一个词时照常响应", async () => {

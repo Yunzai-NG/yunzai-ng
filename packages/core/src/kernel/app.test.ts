@@ -125,6 +125,20 @@ describe("createApp", () => {
     expect(app.view.plugins.list()).toEqual([])
   })
 
+  it("启动时清掉上次遗留的插件临时文件，temp 根下的其他文件不动", async () => {
+    const app = await makeApp()
+    const leftover = join(app.paths.temp, "plugins", "demo")
+    await mkdir(leftover, { recursive: true })
+    await writeFile(join(leftover, "old.png"), "x")
+    await mkdir(join(app.paths.temp, "market"), { recursive: true })
+    await writeFile(join(app.paths.temp, "market", "keep.txt"), "x")
+
+    await app.start()
+
+    await expect(stat(join(app.paths.temp, "plugins"))).rejects.toThrow()
+    expect((await stat(join(app.paths.temp, "market", "keep.txt"))).isFile()).toBe(true)
+  })
+
   it("重复 start 抛错，重复 stop 幂等", async () => {
     const app = await makeApp()
     await app.start()

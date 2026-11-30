@@ -4,12 +4,13 @@
  * 生命周期：随内核创建；无跨事件状态（冷却与等待都在各自的模块里）
  * 注意事项：这是唯一决定「一条消息会发生什么」的地方，顺序即语义：
  *          1. 维护模式 / 忽略自身 —— 在构造事件对象之前判掉，省掉全部派生计算
- *          2. 中间件 —— 可改写 `message`、可注入字段、可 `stop()`
- *          3. `e.prompt()` 等待者 —— 在中间件之后（让改写生效）、路由之前（正在回答问题时
+ *          2. 群前缀 —— 带了就剥掉，之后各层看到的都是剥过的消息（见 scope.ts）
+ *          3. 中间件 —— 可改写 `message`、可注入字段、可 `stop()`
+ *          4. `e.prompt()` 等待者 —— 在中间件之后（让改写生效）、路由之前（正在回答问题时
  *             不该同时触发命令，否则会收到两条回复）
- *          4. 命令路由 —— 只做纯查询与零成本静态过滤；群消息先过群规则（前缀与禁用，见 scope.ts）
- *          5. 冷却 —— 命中之后才计费，且主人豁免
- *          6. 处理函数 —— 返回 `false` 继续找下一条，`block !== false` 则命中即止
+ *          5. 命令路由 —— 只做纯查询与零成本静态过滤；没带群前缀的不进路由，本群禁用的滤掉
+ *          6. 冷却 —— 命中之后才计费，且主人豁免
+ *          7. 处理函数 —— 返回 `false` 继续找下一条，`block !== false` 则命中即止
  *
  *          `submit()` 永不抛出：适配器在 socket 回调里调它，未捕获的 rejection 会变成
  *          `unhandledRejection` 带崩进程。
@@ -28,7 +29,7 @@ import type {
 } from "@yunzai-ng/types"
 import type { CommandRegistration } from "../plugin/hooks.js"
 import type { CoreEventBus } from "../plugin/events.js"
-import { describeMessage, textOf } from "../message/segment.js"
+import { describeMessage } from "../message/segment.js"
 import { parseDuration } from "../util/duration.js"
 import { Semaphore } from "../util/queue.js"
 import { cooldownKey, renderCooldownTip } from "./cooldown.js"
@@ -37,7 +38,14 @@ import type { EventFactory, PluginRuntimeView, RuntimeMessageEvent } from "./eve
 import type { MiddlewarePipeline } from "./middleware.js"
 import type { PromptRegistry } from "./prompt.js"
 import type { CommandRouter, RouterCandidate } from "./router.js"
-import { isScopeDisabled, isScopeEmpty, resolveScope, stripScopePrefix, type ScopeRules } from "./scope.js"
+import {
+  isScopeDisabled,
+  isScopeEmpty,
+  resolveScope,
+  stripScopePrefix,
+  type ResolvedScope,
+  type ScopeRules
+} from "./scope.js"
 
 /**
  * 分发器需要的策略视图
@@ -107,6 +115,9 @@ export interface EventDispatcherOptions {
    */
   readonly groupRules?: (adapterId: string) => boolean
 }
+
+/** 群规则对一条消息的判定：undefined 不受约束；false 要前缀而没带，不进路由 */
+type ScopeVerdict = ResolvedScope | false | undefined
 
 /**
  * 取错误的可读描述
@@ -255,6 +266,7 @@ export class EventDispatcher {
    * @param e 运行时消息事件
    */
   async #processMessage(e: RuntimeMessageEvent): Promise<void> {
+    const verdict = this.#applyScope(e)
     let routed = false
     let reachedCore = false
     // core 里先路由再广播：`message` 总线事件的契约是"命令路由之后触发"，
@@ -263,7 +275,7 @@ export class EventDispatcher {
     try {
       await this.#middlewares.run(e, async () => {
         reachedCore = true
-        routed = await this.#route(e)
+        routed = await this.#route(e, verdict)
         await this.#events.emit("message", e)
       })
       failed = false
@@ -304,12 +316,13 @@ export class EventDispatcher {
    *
    * 代价是中间件与 `message` 总线事件不受限，它们本该是轻量的。
    * @param e 运行时消息事件
+   * @param verdict 群规则判定
    */
-  async #route(e: RuntimeMessageEvent): Promise<boolean> {
+  async #route(e: RuntimeMessageEvent, verdict: ScopeVerdict): Promise<boolean> {
     // 命中等待者即消费掉这条消息，不再进路由；回话不要求群前缀
     if (this.#prompts.offer(e)) return true
 
-    const candidates = this.#scoped(e)
+    const candidates = this.#scoped(e, verdict)
     if (candidates.length === 0) return false
 
     const gate = this.#gate
@@ -330,33 +343,44 @@ export class EventDispatcher {
   }
 
   /**
-   * 按群规则路由：要前缀的群先剥前缀，再滤掉本群禁用的命令
+   * 判群规则；要前缀且带了的，就地从 `e.message` 与 `e.text` 剥掉群前缀
    *
-   * 剥掉的前缀直接写回 `e.text`：插件按 `e.text` / `e.command.rest` 取参数，留着前缀的话
-   * 每个插件都得自己认一遍。没带前缀的消息不进路由，但 `message` 事件照发 —— 统计要数它。
+   * 在中间件之前做：`*体力` 这类由插件中间件改写的写法要看到剥过的消息，否则 `小云*体力` 认不出。
+   * 只剥群前缀及其前后的空白，其余原样交给插件，内核不映射 `#` `*` `%`。
    * @param e 运行时消息事件
-   * @returns 候选命令
+   * @returns 判定
    */
-  #scoped(e: RuntimeMessageEvent): RouterCandidate[] {
+  #applyScope(e: RuntimeMessageEvent): ScopeVerdict {
     const rules = this.#scope?.()
     const gid = e.group?.gid
     if (rules === undefined || !e.isGroup || gid === undefined || isScopeEmpty(rules) || !this.#groupRules(e.bot.adapterId)) {
-      return this.#router.match(e)
+      return undefined
     }
-
     const scope = resolveScope(rules, e.selfId, gid)
-    // 群前缀与机器人昵称常是同一个词（都叫「小云」）：e.text 已剥过昵称，再要求它以前缀开头
-    // 就一条都对不上，故 e.text 不带前缀时再拿原文认一次
-    const text = stripScopePrefix(e.text, scope.prefix) ?? stripScopePrefix(textOf(e.message), scope.prefix)
-    if (text === undefined) return []
-    e.text = text
+    if (scope.prefix.length === 0) return scope
+    const stripped = stripScopePrefix(e.message, e.text, scope.prefix)
+    if (stripped === undefined) return false
+    e.message = stripped.message
+    e.text = stripped.text
+    return scope
+  }
 
+  /**
+   * 按群规则路由：没带前缀的不进路由，再滤掉本群禁用的命令
+   *
+   * 没带前缀的消息照样过中间件、`message` 事件照发 —— 统计要数它。
+   * @param e 运行时消息事件
+   * @param verdict 群规则判定
+   * @returns 候选命令
+   */
+  #scoped(e: RuntimeMessageEvent, verdict: ScopeVerdict): RouterCandidate[] {
+    if (verdict === false) return []
     const candidates = this.#router.match(e)
-    if (scope.disabled.size === 0) return candidates
+    if (verdict === undefined || verdict.disabled.size === 0) return candidates
     return candidates.filter(c => {
-      const off = isScopeDisabled(scope, c.reg.plugin, c.match.name)
+      const off = isScopeDisabled(verdict, c.reg.plugin, c.match.name)
       if (off && this.#logger.isLevelEnabled("debug")) {
-        this.#logger.debug(`命令 ${c.reg.plugin}:${c.match.name} 在群 ${gid} 已禁用，跳过`)
+        this.#logger.debug(`命令 ${c.reg.plugin}:${c.match.name} 在群 ${e.group?.gid ?? "?"} 已禁用，跳过`)
       }
       return !off
     })

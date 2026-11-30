@@ -18,6 +18,7 @@
  *          7) 内核不提供面板前端，只检测有没有插件提供 —— 留兜底会使「替换面板」退化成必须改内核
  */
 import { readFileSync } from "node:fs"
+import { rm } from "node:fs/promises"
 import { isAbsolute, join, resolve } from "node:path"
 import type {
   AccountsView,
@@ -436,6 +437,11 @@ export class App {
 
     const warning = serverSecurityWarning(this.settings)
     if (warning) this.logger.warn(warning)
+
+    // ctx.temp 只在正常卸载时回收；上次崩溃、强杀留下的文件已没有主人，插件加载前清掉
+    await rm(join(this.paths.temp, "plugins"), { recursive: true, force: true }).catch((err: unknown) => {
+      this.logger.warn(`清理上次遗留的插件临时文件失败：${err instanceof Error ? err.message : String(err)}`)
+    })
 
     const report = await this.plugins.loadAll()
     if (report.failed.length > 0) {

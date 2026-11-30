@@ -5,6 +5,7 @@
  * 注意事项：端到端的那几条（真的不回、真的回）在 kernel/runtime.test.ts 的「群规则」里
  */
 import { describe, expect, it } from "vitest"
+import type { Segment } from "@yunzai-ng/types"
 import { isScopeDisabled, isScopeEmpty, resolveScope, stripScopePrefix, type ScopeRule, type ScopeRules } from "./scope.js"
 
 /**
@@ -86,12 +87,37 @@ describe("isScopeDisabled", () => {
 })
 
 describe("stripScopePrefix", () => {
-  it("剥掉前缀与其后的空白；没带前缀时 undefined；不要前缀时原样；几个前缀带上哪个都算", () => {
-    expect(stripScopePrefix("小云 #帮助", ["小云"])).toBe("#帮助")
-    expect(stripScopePrefix("小云#帮助", ["小云"])).toBe("#帮助")
-    expect(stripScopePrefix("#帮助", ["小云"])).toBeUndefined()
-    expect(stripScopePrefix("#帮助", [])).toBe("#帮助")
-    expect(stripScopePrefix("阿云#帮助", ["小云", "阿云"])).toBe("#帮助")
+  /** 纯文本消息 */
+  const msg = (text: string): Segment[] => [{ type: "text", text }]
+
+  it("去掉前缀及其前后的空格，指令里的空格不动", () => {
+    expect(stripScopePrefix(msg("小云 #帮助"), "小云 #帮助", ["小云"])).toEqual({ message: msg("#帮助"), text: "#帮助" })
+    expect(stripScopePrefix(msg("小云 #帮 助"), "小云 #帮 助", ["小云"])).toEqual({ message: msg("#帮 助"), text: "#帮 助" })
+    expect(stripScopePrefix(msg("  小云　*体力"), "小云　*体力", ["小云"])).toEqual({ message: msg("*体力"), text: "*体力" })
+    expect(stripScopePrefix(msg("阿云%帮助"), "阿云%帮助", ["小云", "阿云"])).toEqual({ message: msg("%帮助"), text: "%帮助" })
+  })
+
+  it("没带前缀时 undefined", () => {
+    expect(stripScopePrefix(msg("#帮助"), "#帮助", ["小云"])).toBeUndefined()
+    expect(stripScopePrefix(msg("#小云帮助"), "#小云帮助", ["小云"])).toBeUndefined()
+  })
+
+  it("@ 段与图片段原样保留，前缀跨在空白文本段上也剥得掉", () => {
+    const at: Segment = { type: "at", uid: "10000" }
+    const image: Segment = { type: "image", file: { kind: "url", url: "https://example.com/a.png" } }
+    expect(stripScopePrefix([at, { type: "text", text: " 小云 #帮助" }], "小云 #帮助", ["小云"])).toEqual({
+      message: [at, { type: "text", text: "#帮助" }],
+      text: "#帮助"
+    })
+    expect(stripScopePrefix([{ type: "text", text: "小云 " }, image, { type: "text", text: "#帮助" }], "小云 #帮助", ["小云"])).toEqual({
+      message: [image, { type: "text", text: "#帮助" }],
+      text: "#帮助"
+    })
+  })
+
+  it("昵称在前时只剥群前缀、昵称留着；群前缀与昵称同词时从原文剥", () => {
+    expect(stripScopePrefix(msg("云崽 小云 #帮助"), "小云 #帮助", ["小云"])).toEqual({ message: msg("云崽 #帮助"), text: "#帮助" })
+    expect(stripScopePrefix(msg("小云 #谁"), "#谁", ["小云"])).toEqual({ message: msg("#谁"), text: "#谁" })
   })
 })
 

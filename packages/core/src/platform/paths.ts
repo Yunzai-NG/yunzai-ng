@@ -294,7 +294,7 @@ export async function ensurePaths(paths: RuntimePaths): Promise<RuntimePaths> {
 /**
  * 在临时目录下生成一个带前缀的路径
  *
- * 用完请自行删除；`temp` 目录也会在启动时按保留期清理。
+ * 用完请自行删除：启动时只清 `temp/plugins/`，`temp` 根下的文件不会被自动清理。
  * @param paths 目录布局
  * @param prefix 文件名前缀
  * @param ext 扩展名（含点），如 `".png"`

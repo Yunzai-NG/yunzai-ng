@@ -44,7 +44,7 @@ it("独占文件支持文本和字节，提前删除幂等，关闭时回收其�
   await expect(files.file("x")).rejects.toThrow("已关闭")
 })
 
-it("同键共享下载，不把键当路径；命中不续期", async () => {
+it("同键共享下载，不把键当路径；命中不续期，过期的旧文件过宽限期才删", async () => {
   vi.useFakeTimers()
   const source = { url: "https://example.org/a" }
   const load = () => files.cached("../a", source, { ttl: "1s" })
@@ -57,7 +57,10 @@ it("同键共享下载，不把键当路径；命中不续期", async () => {
   vi.advanceTimersByTime(100)
   const next = await load()
   expect(next).not.toBe(a)
+  // 过期前一刻交出去的路径可能还在被读，不能立刻删
   vi.advanceTimersByTime(60_000)
+  expect(await readFile(a, "utf8")).toBe(source.url)
+  vi.advanceTimersByTime(120_000)
   vi.useRealTimers()
   await vi.waitFor(() => {
     expect(existsSync(a)).toBe(false)

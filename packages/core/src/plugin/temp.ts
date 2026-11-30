@@ -2,7 +2,8 @@
  * 模块职责：创建插件临时文件，合并同键写入并回收过期缓存。
  * 依赖方向：依赖 Node 文件系统、内核文件工具与插件的 HTTP 客户端。
  * 生命周期：每个使用临时文件的插件实例一份，卸载时关闭。
- * 注意事项：缓存键不参与路径拼接；关闭后才完成的写入也要删除。
+ * 注意事项：缓存键不参与路径拼接；关闭后才完成的写入也要删除。过期的共享文件先摘出缓存、
+ *          过宽限期再删：过期前一刻交出去的路径可能还在被适配器异步读取。
  */
 import { randomUUID } from "node:crypto"
 import { rm } from "node:fs/promises"
@@ -11,11 +12,16 @@ import type { HttpClient, PluginTemp, TempCacheOptions, TempFile, TempSource } f
 import { parseDuration } from "../util/duration.js"
 import { atomicWrite } from "../util/fs.js"
 
+/** 过期的共享文件至少再留这么久才删 */
+const RETIRE_GRACE = 60_000
+
 /** 文件由创建它的实例回收；重载间不共享引用。 */
 export class TempFiles implements PluginTemp {
   readonly #owned = new Set<string>()
   readonly #cache = new Map<string, { path: string; until: number }>()
   readonly #pending = new Map<string, Promise<string>>()
+  /** 已过期、等宽限期满再删的共享文件 → 删除时刻 */
+  readonly #retired = new Map<string, number>()
   #timer?: NodeJS.Timeout
   #closed = false
 
@@ -61,7 +67,7 @@ export class TempFiles implements PluginTemp {
         throw new Error("插件临时文件接口已关闭")
       }
       this.#cache.set(key, { path: file.path, until: Date.now() + ttl })
-      this.#timer ??= setInterval(() => this.#sweep(), 60_000).unref()
+      this.#arm()
       return file.path
     }).finally(() => this.#pending.delete(key))
     this.#pending.set(key, task)
@@ -74,16 +80,27 @@ export class TempFiles implements PluginTemp {
     this.#owned.delete(path)
   }
 
+  #arm(): void {
+    this.#timer ??= setInterval(() => this.#sweep(), 60_000).unref()
+  }
+
   #expire(key: string, path: string): void {
     this.#cache.delete(key)
-    void this.#remove(path).catch(this.onError)
+    this.#retired.set(path, Date.now() + RETIRE_GRACE)
+    this.#arm()
   }
 
   #sweep(): void {
+    const now = Date.now()
     for (const [key, entry] of this.#cache) {
-      if (entry.until <= Date.now()) this.#expire(key, entry.path)
+      if (entry.until <= now) this.#expire(key, entry.path)
     }
-    if (!this.#cache.size) {
+    for (const [path, at] of this.#retired) {
+      if (at > now) continue
+      this.#retired.delete(path)
+      void this.#remove(path).catch(this.onError)
+    }
+    if (!this.#cache.size && !this.#retired.size) {
       clearInterval(this.#timer)
       this.#timer = undefined
     }
@@ -94,6 +111,7 @@ export class TempFiles implements PluginTemp {
     this.#closed = true
     clearInterval(this.#timer)
     this.#cache.clear()
+    this.#retired.clear()
     for (const path of this.#owned) await this.#remove(path).catch(this.onError)
   }
 }

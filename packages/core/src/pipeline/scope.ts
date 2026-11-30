@@ -15,6 +15,7 @@
  *          主人不豁免：在某个群禁了一个插件，主人在那里同样叫不动它 —— 豁免了的话，主人自己
  *          试一下发现「还能用」，会以为禁用没生效。
  */
+import type { Segment } from "@yunzai-ng/types"
 
 /** 一套前缀与禁用，规则与规则套餐同形 */
 export interface ScopeBody {
@@ -136,19 +137,76 @@ export function isScopeDisabled(scope: ResolvedScope, plugin: string, command: s
   return scope.disabled.has(plugin) || scope.disabled.has(`${plugin}:${command}`)
 }
 
+/** 去掉群前缀后的消息 */
+export interface ScopeStripped {
+  /** 消息段，只少了群前缀及其前后的空白 */
+  readonly message: Segment[]
+  /** 纯文本视图 */
+  readonly text: string
+}
+
 /**
- * 去掉群前缀
+ * 去掉群前缀及其前后的空白，其余内容原样保留：`小云 #帮 助` → `#帮 助`
  *
- * 前缀后面的空白一并去掉：`小云 #帮助` 与 `小云#帮助` 都该当作 `#帮助`。几个前缀里取最长的那个对上的，
- * 免得 `云` 与 `小云` 同在时把 `小云#帮助` 剥成 `#帮助` 之外的样子。
- * @param text 消息纯文本
- * @param prefixes 可用的前缀，已按长度降序；空数组即不要
- * @returns 去掉前缀后的文本；要前缀而没带时 undefined
+ * 先在已剥过昵称的 `text` 上认（昵称在前时 `云崽 小云#帮助`），认不出再看原文开头
+ * （群前缀与昵称是同一个词时 `text` 已没有它）。昵称留在消息段里，不改 `atMe` 的来源。
+ * @param message 消息段
+ * @param text 当前纯文本视图（已 trim、已剥昵称）
+ * @param prefixes 可用的前缀，已按长度降序，非空
+ * @returns 去掉前缀后的消息；没带前缀时 undefined
  */
-export function stripScopePrefix(text: string, prefixes: readonly string[]): string | undefined {
-  if (prefixes.length === 0) return text
+export function stripScopePrefix(message: readonly Segment[], text: string, prefixes: readonly string[]): ScopeStripped | undefined {
+  const raw = rawTextOf(message)
+  const end = raw.trimEnd().length
+  const at = end - text.length
   const hit = prefixes.find(p => text.startsWith(p))
-  return hit === undefined ? undefined : text.slice(hit.length).trimStart()
+  if (hit !== undefined && at >= 0 && raw.slice(at, end) === text) {
+    const rest = text.slice(hit.length).trimStart()
+    const from = raw.slice(0, at).trim() === "" ? 0 : at
+    return { message: cutText(message, from, end - rest.length), text: rest }
+  }
+
+  const body = raw.trimStart()
+  const first = prefixes.find(p => body.startsWith(p))
+  if (first === undefined) return undefined
+  const rest = body.slice(first.length).trimStart()
+  const stripped = cutText(message, 0, raw.length - rest.length)
+  return { message: stripped, text: rawTextOf(stripped).trim() }
+}
+
+/**
+ * 拼接全部文本段，不 trim
+ * @param message 消息段
+ * @returns 文本
+ */
+function rawTextOf(message: readonly Segment[]): string {
+  let text = ""
+  for (const s of message) if (s.type === "text") text += s.text
+  return text
+}
+
+/**
+ * 按拼接后的文本位置删去 `[from, to)`，非文本段与其余文本不动，删空的文本段整段去掉
+ * @param message 消息段
+ * @param from 起点
+ * @param to 终点
+ * @returns 新的消息段
+ */
+function cutText(message: readonly Segment[], from: number, to: number): Segment[] {
+  const out: Segment[] = []
+  let offset = 0
+  for (const s of message) {
+    if (s.type !== "text") {
+      out.push(s)
+      continue
+    }
+    const a = Math.min(Math.max(0, from - offset), s.text.length)
+    const b = Math.min(Math.max(0, to - offset), s.text.length)
+    offset += s.text.length
+    if (a >= b) out.push(s)
+    else if (a > 0 || b < s.text.length) out.push({ ...s, text: s.text.slice(0, a) + s.text.slice(b) })
+  }
+  return out
 }
 
 /**
